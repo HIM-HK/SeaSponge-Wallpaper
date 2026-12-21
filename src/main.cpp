@@ -5,6 +5,9 @@
 #include <strmif.h>
 #include <control.h>
 #include <evcode.h>
+#include <mfapi.h>
+#include <mfplay.h>
+#include <propvarutil.h>
 
 #include <algorithm>
 #include <codecvt>
@@ -45,6 +48,77 @@ IMediaSeeking* g_seeking = nullptr;
 IVideoWindow* g_videoWindow = nullptr;
 IBasicAudio* g_audio = nullptr;
 IMediaEventEx* g_mediaEvents = nullptr;
+IMFPMediaPlayer* g_mfPlayer = nullptr;
+HWND g_desktopHost = nullptr;
+
+class MediaPlayerCallback final : public IMFPMediaPlayerCallback {
+public:
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** object) override {
+        if (!object) return E_POINTER;
+        *object = nullptr;
+        if (riid == IID_IUnknown || riid == IID_IMFPMediaPlayerCallback) {
+            *object = this;
+            AddRef();
+            return S_OK;
+        }
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return InterlockedIncrement(&m_refs); }
+    ULONG STDMETHODCALLTYPE Release() override {
+        ULONG refs = InterlockedDecrement(&m_refs);
+        return refs;
+    }
+    void STDMETHODCALLTYPE OnMediaPlayerEvent(MFP_EVENT_HEADER* event) override {
+        if (!event) return;
+        switch (event->eEventType) {
+        case MFP_EVENT_TYPE_MEDIAITEM_CREATED: {
+            auto* created = MFP_GET_MEDIAITEM_CREATED_EVENT(event);
+            if (created && created->pMediaItem && g_mfPlayer) {
+                g_mfPlayer->SetMediaItem(created->pMediaItem);
+                g_mfPlayer->SetBorderColor(RGB(0, 0, 0));
+                if (g_settings.fit == FitMode::Stretch)
+                    g_mfPlayer->SetAspectRatioMode(MFVideoARMode_None);
+                else
+                    g_mfPlayer->SetAspectRatioMode(MFVideoARMode_PreservePicture);
+                g_mfPlayer->SetVolume(g_settings.muted ? 0.0f : g_settings.volume / 100.0f);
+                g_mfPlayer->SetMute(g_settings.muted ? TRUE : FALSE);
+            }
+            break;
+        }
+        case MFP_EVENT_TYPE_MEDIAITEM_SET:
+            if (g_mfPlayer) g_mfPlayer->Play();
+            break;
+        case MFP_EVENT_TYPE_PLAYBACK_ENDED:
+            if (g_settings.loop && g_mfPlayer) {
+                PROPVARIANT position{};
+                PropVariantInit(&position);
+                position.vt = VT_I8;
+                position.hVal.QuadPart = 0;
+                g_mfPlayer->SetPosition(MFP_POSITIONTYPE_100NS, &position);
+                PropVariantClear(&position);
+                g_mfPlayer->Play();
+            }
+            break;
+        case MFP_EVENT_TYPE_ERROR:
+            MessageBoxW(g_wallWindow, L"无法播放该视频。\n请确认 MP4 使用 H.264 编码，并安装相应解码器。",
+                L"海绵动态壁纸", MB_OK | MB_ICONERROR);
+            break;
+        default:
+            break;
+        }
+    }
+private:
+    LONG m_refs = 1;
+};
+
+MediaPlayerCallback g_mfCallback;
+
+extern "C" {
+const IID IID_IMFPMediaPlayerCallback = {
+    0x766c8ffb, 0x5fdb, 0x4fea,
+    {0xa2, 0x8d, 0xb9, 0x12, 0x99, 0x6f, 0x51, 0xbd}
+};
+}
 
 std::wstring Utf8ToWide(const std::string& s) {
     if (s.empty()) return {};
@@ -197,16 +271,17 @@ HWND FindDesktopWorker() {
     return progman;
 }
 
+void ApplyFit();
+
 void ApplyDesktopRect() {
-    if (!g_wallWindow) g_wallWindow = FindDesktopWorker();
-    if (!g_wallWindow) return;
+    if (!g_desktopHost) g_desktopHost = FindDesktopWorker();
+    if (!g_desktopHost || !g_wallWindow) return;
 
     RECT rc{};
-    GetClientRect(g_wallWindow, &rc);
-    if (g_settings.fit == FitMode::Stretch) {
-        SetWindowPos(g_wallWindow, HWND_TOP, rc.left, rc.top,
-            rc.right - rc.left, rc.bottom - rc.top, SWP_NOACTIVATE);
-    }
+    GetClientRect(g_desktopHost, &rc);
+    SetWindowPos(g_wallWindow, HWND_TOP, 0, 0,
+        rc.right - rc.left, rc.bottom - rc.top, SWP_NOACTIVATE);
+    ApplyFit();
 }
 
 LRESULT CALLBACK WallWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -235,7 +310,22 @@ void ReleaseGraph() {
     if (g_graph) { g_graph->Release(); g_graph = nullptr; }
 }
 
+void ReleaseMediaFoundation() {
+    if (g_mfPlayer) {
+        g_mfPlayer->Shutdown();
+        g_mfPlayer->Release();
+        g_mfPlayer = nullptr;
+    }
+}
+
 void ApplyFit() {
+    if (g_mfPlayer) {
+        g_mfPlayer->SetAspectRatioMode(
+            g_settings.fit == FitMode::Stretch
+                ? MFVideoARMode_None
+                : MFVideoARMode_PreservePicture);
+        g_mfPlayer->UpdateVideo();
+    }
     if (!g_videoWindow || !g_wallWindow) return;
     RECT rc{};
     GetClientRect(g_wallWindow, &rc);
@@ -246,9 +336,39 @@ void ApplyFit() {
     g_videoWindow->SetWindowPosition(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top);
 }
 
+bool StartMediaFoundation() {
+    ReleaseMediaFoundation();
+    if (g_settings.videoPath.empty() || !fs::exists(g_settings.videoPath) || !g_wallWindow)
+        return false;
+
+    HRESULT hr = MFPCreateMediaPlayer(
+        g_settings.videoPath.c_str(),
+        TRUE,
+        MFP_OPTION_NONE,
+        &g_mfCallback,
+        g_wallWindow,
+        &g_mfPlayer);
+    if (FAILED(hr) || !g_mfPlayer) {
+        g_mfPlayer = nullptr;
+        return false;
+    }
+
+    g_mfPlayer->SetBorderColor(RGB(0, 0, 0));
+    g_mfPlayer->SetAspectRatioMode(
+        g_settings.fit == FitMode::Stretch
+            ? MFVideoARMode_None
+            : MFVideoARMode_PreservePicture);
+    g_mfPlayer->SetVolume(g_settings.muted ? 0.0f : g_settings.volume / 100.0f);
+    g_mfPlayer->SetMute(g_settings.muted ? TRUE : FALSE);
+    g_settings.paused = false;
+    return true;
+}
+
 bool StartVideo() {
+    ReleaseMediaFoundation();
     ReleaseGraph();
     if (g_settings.videoPath.empty() || !fs::exists(g_settings.videoPath)) return false;
+    if (StartMediaFoundation()) return true;
 
     if (FAILED(CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER,
         IID_IGraphBuilder, reinterpret_cast<void**>(&g_graph)))) return false;
@@ -278,6 +398,14 @@ bool StartVideo() {
 }
 
 void TogglePause() {
+    if (g_mfPlayer) {
+        MFP_MEDIAPLAYER_STATE state = MFP_MEDIAPLAYER_STATE_EMPTY;
+        g_mfPlayer->GetState(&state);
+        if (g_settings.paused) g_mfPlayer->Play();
+        else g_mfPlayer->Pause();
+        g_settings.paused = !g_settings.paused;
+        return;
+    }
     if (!g_control) return;
     if (g_settings.paused) g_control->Run();
     else g_control->Pause();
@@ -286,12 +414,18 @@ void TogglePause() {
 
 void ToggleMute() {
     g_settings.muted = !g_settings.muted;
+    if (g_mfPlayer) {
+        g_mfPlayer->SetMute(g_settings.muted ? TRUE : FALSE);
+        g_mfPlayer->SetVolume(g_settings.muted ? 0.0f : g_settings.volume / 100.0f);
+    }
     if (g_audio) g_audio->put_Volume(g_settings.muted ? -10000 : -5000 + g_settings.volume * 50);
     SaveSettings();
 }
 
 void SetVolume(int volume) {
     g_settings.volume = std::clamp(volume, 0, 100);
+    if (g_mfPlayer)
+        g_mfPlayer->SetVolume(g_settings.muted ? 0.0f : g_settings.volume / 100.0f);
     if (g_audio) g_audio->put_Volume(g_settings.muted ? -10000 : -5000 + g_settings.volume * 50);
 }
 
@@ -488,6 +622,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_DESTROY:
         KillTimer(hwnd, TIMER_KEEP_DESKTOP);
         Shell_NotifyIconW(NIM_DELETE, &g_tray);
+        ReleaseMediaFoundation();
         ReleaseGraph();
         PostQuitMessage(0);
         return 0;
@@ -497,6 +632,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    MFStartup(MF_VERSION, MFSTARTUP_FULL);
     LoadSettings();
     SetStartup(g_settings.startup);
 
@@ -521,6 +657,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     RegisterClassW(&wallClass);
 
     HWND desktop = FindDesktopWorker();
+    g_desktopHost = desktop;
     RECT rc{};
     GetClientRect(desktop, &rc);
     g_wallWindow = CreateWindowExW(WS_EX_TOOLWINDOW, L"SeaSpongeWallpaperCanvas",
@@ -540,6 +677,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         DispatchMessageW(&msg);
     }
     DestroyWindow(g_wallWindow);
+    MFShutdown();
     CoUninitialize();
     return 0;
 }
