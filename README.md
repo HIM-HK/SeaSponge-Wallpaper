@@ -1,0 +1,43 @@
+# 海绵动态壁纸
+
+一个轻量的 Windows 原生 C++ 动态壁纸软件。使用 DirectShow 播放本地 MP4，并将播放器窗口嵌入桌面图标层后方。
+
+## 功能
+
+- 导入并循环播放本地 MP4
+- 桌面壁纸窗口嵌入
+- 系统托盘常驻
+- 暂停/继续、静音、音量调节
+- 填充、拉伸、居中三种画面模式
+- 开机自启动开关
+- 记住上次播放的文件和设置
+- 日志最小化设计，播放界面内存占用以桌面播放器为基础，应用本体约占用 10-20 MB
+
+> 实际内存占用取决于视频解码器、显卡与视频分辨率。建议使用已优化的 H.264/H.265 MP4，并关闭不必要的高分辨率视频。
+
+## 编译
+
+需要 Windows 10/11、CMake 3.20+ 和 Visual Studio 2022（桌面 C++ 工作负载）或支持 Windows SDK 的 LLVM/Clang。
+
+```powershell
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release
+```
+
+LLVM/MinGW 示例：
+
+```powershell
+cmake -S . -B build -G Ninja -DCMAKE_CXX_COMPILER=clang++
+cmake --build build --config Release
+```
+
+可执行文件位于 `build/Release/海绵动态壁纸.exe`（Visual Studio）或 `build/海绵动态壁纸.exe`（Ninja）。
+
+## 使用
+
+1. 启动软件。
+2. 右键托盘图标，选择“导入 MP4”。
+3. 选择文件后壁纸立即播放。
+4. 在“设置”中调整音量、画面、静音、循环和开机启动。
+
+程序退出后桌面壁纸窗口会随进程结束而消失。
