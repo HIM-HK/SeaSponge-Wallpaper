@@ -50,6 +50,14 @@ IBasicAudio* g_audio = nullptr;
 IMediaEventEx* g_mediaEvents = nullptr;
 IMFPMediaPlayer* g_mfPlayer = nullptr;
 HWND g_desktopHost = nullptr;
+bool g_mfStarted = false;
+HMODULE g_mfPlayModule = nullptr;
+HMODULE g_mfPlatModule = nullptr;
+
+using MfpCreateMediaPlayerFn = HRESULT(WINAPI*)(LPCWSTR, BOOL, MFP_CREATION_OPTIONS,
+    IMFPMediaPlayerCallback*, HWND, IMFPMediaPlayer**);
+using MfStartupFn = HRESULT(WINAPI*)(ULONG, DWORD);
+using MfShutdownFn = HRESULT(WINAPI*)(void);
 
 class MediaPlayerCallback final : public IMFPMediaPlayerCallback {
 public:
@@ -254,10 +262,11 @@ BOOL CALLBACK EnumDesktopWindowsProc(HWND hwnd, LPARAM) {
     if (_wcsicmp(cls, L"WorkerW") == 0) {
         HWND child = FindWindowExW(hwnd, nullptr, L"SHELLDLL_DefView", nullptr);
         if (child) {
-            g_wallWindow = FindWindowExW(nullptr, hwnd, L"WorkerW", nullptr);
-            if (!g_wallWindow) g_wallWindow = hwnd;
+            g_desktopHost = FindWindowExW(nullptr, hwnd, L"WorkerW", nullptr);
+            if (!g_desktopHost) g_desktopHost = FindWindowExW(nullptr, nullptr, L"WorkerW", nullptr);
             return FALSE;
         }
+        if (!g_desktopHost) g_desktopHost = hwnd;
     }
     return TRUE;
 }
@@ -265,9 +274,9 @@ BOOL CALLBACK EnumDesktopWindowsProc(HWND hwnd, LPARAM) {
 HWND FindDesktopWorker() {
     HWND progman = FindWindowW(L"Progman", nullptr);
     if (progman) SendMessageTimeoutW(progman, 0x052C, 0, 0, SMTO_NORMAL, 1000, nullptr);
-    g_wallWindow = nullptr;
+    g_desktopHost = nullptr;
     EnumWindows(EnumDesktopWindowsProc, 0);
-    if (g_wallWindow) return g_wallWindow;
+    if (g_desktopHost) return g_desktopHost;
     return progman;
 }
 
@@ -279,13 +288,22 @@ void ApplyDesktopRect() {
 
     RECT rc{};
     GetClientRect(g_desktopHost, &rc);
-    SetWindowPos(g_wallWindow, HWND_TOP, 0, 0,
+    SetWindowPos(g_wallWindow, HWND_BOTTOM, 0, 0,
         rc.right - rc.left, rc.bottom - rc.top, SWP_NOACTIVATE);
     ApplyFit();
 }
 
 LRESULT CALLBACK WallWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+    case WM_MOUSEACTIVATE:
+        return MA_NOACTIVATE;
+    case WM_NCHITTEST:
+        return HTTRANSPARENT;
+    case WM_LBUTTONDOWN:
+    case WM_RBUTTONDOWN:
+    case WM_MBUTTONDOWN:
+    case WM_MOUSEMOVE:
+        return 0;
     case WM_PAINT: {
         PAINTSTRUCT ps{};
         HDC dc = BeginPaint(hwnd, &ps);
@@ -341,7 +359,20 @@ bool StartMediaFoundation() {
     if (g_settings.videoPath.empty() || !fs::exists(g_settings.videoPath) || !g_wallWindow)
         return false;
 
-    HRESULT hr = MFPCreateMediaPlayer(
+    if (!g_mfStarted) {
+        g_mfPlatModule = LoadLibraryW(L"mfplat.dll");
+        g_mfPlayModule = LoadLibraryW(L"mfplay.dll");
+        if (!g_mfPlatModule || !g_mfPlayModule) return false;
+        auto mfStartup = reinterpret_cast<MfStartupFn>(
+            GetProcAddress(g_mfPlatModule, "MFStartup"));
+        if (!mfStartup || FAILED(mfStartup(MF_VERSION, MFSTARTUP_FULL))) return false;
+        g_mfStarted = true;
+    }
+
+    auto mfpCreate = reinterpret_cast<MfpCreateMediaPlayerFn>(
+        GetProcAddress(g_mfPlayModule, "MFPCreateMediaPlayer"));
+    if (!mfpCreate) return false;
+    HRESULT hr = mfpCreate(
         g_settings.videoPath.c_str(),
         TRUE,
         MFP_OPTION_NONE,
@@ -632,7 +663,6 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
-    MFStartup(MF_VERSION, MFSTARTUP_FULL);
     LoadSettings();
     SetStartup(g_settings.startup);
 
@@ -660,11 +690,13 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     g_desktopHost = desktop;
     RECT rc{};
     GetClientRect(desktop, &rc);
-    g_wallWindow = CreateWindowExW(WS_EX_TOOLWINDOW, L"SeaSpongeWallpaperCanvas",
+    g_wallWindow = CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+        L"SeaSpongeWallpaperCanvas",
         nullptr, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
         rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
         desktop, nullptr, instance, nullptr);
-    SetWindowPos(g_wallWindow, HWND_TOP, 0, 0,
+    SetWindowPos(g_wallWindow, HWND_BOTTOM, 0, 0,
         rc.right - rc.left, rc.bottom - rc.top, SWP_NOACTIVATE);
 
     AddTray(main);
@@ -677,7 +709,16 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         DispatchMessageW(&msg);
     }
     DestroyWindow(g_wallWindow);
-    MFShutdown();
+    if (g_mfStarted) {
+        if (g_mfPlatModule) {
+            auto mfShutdown = reinterpret_cast<MfShutdownFn>(
+                GetProcAddress(g_mfPlatModule, "MFShutdown"));
+            if (mfShutdown) mfShutdown();
+        }
+        g_mfStarted = false;
+    }
+    if (g_mfPlayModule) { FreeLibrary(g_mfPlayModule); g_mfPlayModule = nullptr; }
+    if (g_mfPlatModule) { FreeLibrary(g_mfPlatModule); g_mfPlatModule = nullptr; }
     CoUninitialize();
     return 0;
 }

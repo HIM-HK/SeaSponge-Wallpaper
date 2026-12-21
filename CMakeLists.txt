@@ -11,7 +11,7 @@ add_executable(海绵动态壁纸 WIN32
 
 target_compile_definitions(海绵动态壁纸 PRIVATE UNICODE _UNICODE NOMINMAX)
 target_link_libraries(海绵动态壁纸 PRIVATE
-    strmiids quartz ole32 oleaut32 shell32 comdlg32 comctl32 advapi32 gdi32 user32 mfplay mfplat propsys uuid
+    strmiids quartz ole32 oleaut32 shell32 comdlg32 comctl32 advapi32 gdi32 user32
 )
 
 if(MSVC)
