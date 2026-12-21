@@ -1,4 +1,5 @@
-build/
+build/*
+!build/海绵动态壁纸.exe
 out/
 .vs/
 *.user
