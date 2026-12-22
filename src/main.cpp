@@ -49,11 +49,13 @@ IVideoWindow* g_videoWindow = nullptr;
 IBasicAudio* g_audio = nullptr;
 IMediaEventEx* g_mediaEvents = nullptr;
 IMFPMediaPlayer* g_mfPlayer = nullptr;
+HWND g_mfVideoWindow = nullptr;
 HWND g_desktopHost = nullptr;
 bool g_mfStarted = false;
 HMODULE g_mfPlayModule = nullptr;
 HMODULE g_mfPlatModule = nullptr;
 HANDLE g_singleInstanceMutex = nullptr;
+RECT g_virtualScreenRect{};
 
 using MfpCreateMediaPlayerFn = HRESULT(WINAPI*)(LPCWSTR, BOOL, MFP_CREATION_OPTIONS,
     IMFPMediaPlayerCallback*, HWND, IMFPMediaPlayer**);
@@ -263,9 +265,18 @@ BOOL CALLBACK EnumDesktopWindowsProc(HWND hwnd, LPARAM) {
     if (_wcsicmp(cls, L"WorkerW") == 0) {
         HWND child = FindWindowExW(hwnd, nullptr, L"SHELLDLL_DefView", nullptr);
         if (child) {
-            g_desktopHost = FindWindowExW(nullptr, hwnd, L"WorkerW", nullptr);
-            if (!g_desktopHost) g_desktopHost = FindWindowExW(nullptr, nullptr, L"WorkerW", nullptr);
-            return FALSE;
+            HWND previous = GetWindow(hwnd, GW_HWNDPREV);
+            HWND next = GetWindow(hwnd, GW_HWNDNEXT);
+            wchar_t neighborClass[64]{};
+            if (previous) {
+                GetClassNameW(previous, neighborClass, 64);
+                if (_wcsicmp(neighborClass, L"WorkerW") == 0) g_desktopHost = previous;
+            }
+            if (!g_desktopHost && next) {
+                GetClassNameW(next, neighborClass, 64);
+                if (_wcsicmp(neighborClass, L"WorkerW") == 0) g_desktopHost = next;
+            }
+            return g_desktopHost ? FALSE : TRUE;
         }
         if (!g_desktopHost) g_desktopHost = hwnd;
     }
@@ -285,11 +296,20 @@ void ApplyFit();
 
 void ApplyDesktopRect() {
     if (!g_wallWindow) return;
-    int left = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    int top = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    int width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    int height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    SetWindowPos(g_wallWindow, HWND_BOTTOM, left, top, width, height,
+    if (g_desktopHost) {
+        RECT rc{};
+        GetClientRect(g_desktopHost, &rc);
+        g_virtualScreenRect = rc;
+    } else {
+        g_virtualScreenRect.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        g_virtualScreenRect.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        g_virtualScreenRect.right = g_virtualScreenRect.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        g_virtualScreenRect.bottom = g_virtualScreenRect.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    }
+    int width = g_virtualScreenRect.right - g_virtualScreenRect.left;
+    int height = g_virtualScreenRect.bottom - g_virtualScreenRect.top;
+    SetWindowPos(g_wallWindow, HWND_BOTTOM,
+        g_virtualScreenRect.left, g_virtualScreenRect.top, width, height,
         SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     ApplyFit();
 }
@@ -335,6 +355,7 @@ void ReleaseMediaFoundation() {
         g_mfPlayer->Release();
         g_mfPlayer = nullptr;
     }
+    g_mfVideoWindow = nullptr;
 }
 
 void ApplyFit() {
@@ -344,6 +365,34 @@ void ApplyFit() {
                 ? MFVideoARMode_None
                 : MFVideoARMode_PreservePicture);
         g_mfPlayer->UpdateVideo();
+        if (!g_mfVideoWindow) g_mfPlayer->GetVideoWindow(&g_mfVideoWindow);
+        RECT rc{};
+        GetClientRect(g_wallWindow, &rc);
+        if (g_settings.fit == FitMode::Center && g_mfVideoWindow) {
+            SIZE videoSize{}, pixelSize{};
+            if (SUCCEEDED(g_mfPlayer->GetNativeVideoSize(&videoSize, &pixelSize)) &&
+                videoSize.cx > 0 && videoSize.cy > 0) {
+                int boxWidth = rc.right - rc.left;
+                int boxHeight = rc.bottom - rc.top;
+                int width = videoSize.cx;
+                int height = videoSize.cy;
+                if (width > boxWidth || height > boxHeight) {
+                    double scale = std::min(
+                        static_cast<double>(boxWidth) / width,
+                        static_cast<double>(boxHeight) / height);
+                    width = static_cast<int>(width * scale);
+                    height = static_cast<int>(height * scale);
+                }
+                int left = rc.left + (boxWidth - width) / 2;
+                int top = rc.top + (boxHeight - height) / 2;
+                SetWindowPos(g_mfVideoWindow, HWND_TOP, left, top, width, height,
+                    SWP_NOACTIVATE | SWP_NOZORDER);
+            }
+        } else if (g_mfVideoWindow) {
+            SetWindowPos(g_mfVideoWindow, HWND_TOP, rc.left, rc.top,
+                rc.right - rc.left, rc.bottom - rc.top,
+                SWP_NOACTIVATE | SWP_NOZORDER);
+        }
     }
     if (!g_videoWindow || !g_wallWindow) return;
     RECT rc{};
@@ -702,17 +751,25 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     wallClass.lpszClassName = L"SeaSpongeWallpaperCanvas";
     RegisterClassW(&wallClass);
 
-    int left = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    int top = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    int width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    int height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    g_desktopHost = FindDesktopWorker();
+    RECT rc{};
+    if (g_desktopHost) GetClientRect(g_desktopHost, &rc);
+    else {
+        rc.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        rc.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        rc.right = rc.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        rc.bottom = rc.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    }
+    g_virtualScreenRect = rc;
+    int width = rc.right - rc.left;
+    int height = rc.bottom - rc.top;
     g_wallWindow = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
         L"SeaSpongeWallpaperCanvas",
-        nullptr, WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS,
-        left, top, width, height,
-        nullptr, nullptr, instance, nullptr);
-    SetWindowPos(g_wallWindow, HWND_BOTTOM, left, top, width, height,
+        nullptr, (g_desktopHost ? WS_CHILD : WS_POPUP) | WS_VISIBLE | WS_CLIPSIBLINGS,
+        rc.left, rc.top, width, height,
+        g_desktopHost, nullptr, instance, nullptr);
+    SetWindowPos(g_wallWindow, HWND_BOTTOM, rc.left, rc.top, width, height,
         SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 
     AddTray(main);

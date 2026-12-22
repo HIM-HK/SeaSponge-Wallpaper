@@ -7,6 +7,7 @@ set(CMAKE_CXX_EXTENSIONS OFF)
 
 add_executable(海绵动态壁纸 WIN32
     src/main.cpp
+    SeaSpongeWallpaper.manifest
 )
 
 target_compile_definitions(海绵动态壁纸 PRIVATE UNICODE _UNICODE NOMINMAX)
