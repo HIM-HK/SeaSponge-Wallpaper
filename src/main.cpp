@@ -53,6 +53,7 @@ HWND g_desktopHost = nullptr;
 bool g_mfStarted = false;
 HMODULE g_mfPlayModule = nullptr;
 HMODULE g_mfPlatModule = nullptr;
+HANDLE g_singleInstanceMutex = nullptr;
 
 using MfpCreateMediaPlayerFn = HRESULT(WINAPI*)(LPCWSTR, BOOL, MFP_CREATION_OPTIONS,
     IMFPMediaPlayerCallback*, HWND, IMFPMediaPlayer**);
@@ -283,13 +284,13 @@ HWND FindDesktopWorker() {
 void ApplyFit();
 
 void ApplyDesktopRect() {
-    if (!g_desktopHost) g_desktopHost = FindDesktopWorker();
-    if (!g_desktopHost || !g_wallWindow) return;
-
-    RECT rc{};
-    GetClientRect(g_desktopHost, &rc);
-    SetWindowPos(g_wallWindow, HWND_BOTTOM, 0, 0,
-        rc.right - rc.left, rc.bottom - rc.top, SWP_NOACTIVATE);
+    if (!g_wallWindow) return;
+    int left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    SetWindowPos(g_wallWindow, HWND_BOTTOM, left, top, width, height,
+        SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     ApplyFit();
 }
 
@@ -348,10 +349,12 @@ void ApplyFit() {
     RECT rc{};
     GetClientRect(g_wallWindow, &rc);
     if (g_settings.fit == FitMode::Center) {
-        SetWindowPos(g_wallWindow, HWND_TOP, rc.left, rc.top,
-            rc.right - rc.left, rc.bottom - rc.top, SWP_NOACTIVATE);
+        g_videoWindow->SetWindowPosition(rc.left, rc.top,
+            rc.right - rc.left, rc.bottom - rc.top);
+    } else {
+        g_videoWindow->SetWindowPosition(rc.left, rc.top,
+            rc.right - rc.left, rc.bottom - rc.top);
     }
-    g_videoWindow->SetWindowPosition(rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top);
 }
 
 bool StartMediaFoundation() {
@@ -475,7 +478,10 @@ void ChooseVideo(HWND owner) {
         g_settings.videoPath = file;
         g_settings.paused = false;
         SaveSettings();
-        StartVideo();
+        if (!StartVideo()) {
+            MessageBoxW(owner, L"无法播放所选 MP4。\n请确认文件未损坏，且视频使用 H.264 编码。",
+                L"海绵动态壁纸", MB_OK | MB_ICONERROR);
+        }
     }
 }
 
@@ -648,7 +654,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         return 0;
     case WM_DISPLAYCHANGE:
-        if (g_wallWindow) ApplyFit();
+        if (g_wallWindow) ApplyDesktopRect();
         return 0;
     case WM_DESTROY:
         KillTimer(hwnd, TIMER_KEEP_DESKTOP);
@@ -663,6 +669,16 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+
+    g_singleInstanceMutex = CreateMutexW(nullptr, TRUE,
+        L"Local\\SeaSpongeWallpaper.SingleInstance");
+    if (!g_singleInstanceMutex ||
+        GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (g_singleInstanceMutex) CloseHandle(g_singleInstanceMutex);
+        CoUninitialize();
+        return 0;
+    }
+
     LoadSettings();
     SetStartup(g_settings.startup);
 
@@ -686,18 +702,18 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     wallClass.lpszClassName = L"SeaSpongeWallpaperCanvas";
     RegisterClassW(&wallClass);
 
-    HWND desktop = FindDesktopWorker();
-    g_desktopHost = desktop;
-    RECT rc{};
-    GetClientRect(desktop, &rc);
+    int left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    int top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    int width = GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    int height = GetSystemMetrics(SM_CYVIRTUALSCREEN);
     g_wallWindow = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
         L"SeaSpongeWallpaperCanvas",
-        nullptr, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
-        rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
-        desktop, nullptr, instance, nullptr);
-    SetWindowPos(g_wallWindow, HWND_BOTTOM, 0, 0,
-        rc.right - rc.left, rc.bottom - rc.top, SWP_NOACTIVATE);
+        nullptr, WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS,
+        left, top, width, height,
+        nullptr, nullptr, instance, nullptr);
+    SetWindowPos(g_wallWindow, HWND_BOTTOM, left, top, width, height,
+        SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 
     AddTray(main);
     SetTimer(main, TIMER_KEEP_DESKTOP, 1000, nullptr);
@@ -719,6 +735,10 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     }
     if (g_mfPlayModule) { FreeLibrary(g_mfPlayModule); g_mfPlayModule = nullptr; }
     if (g_mfPlatModule) { FreeLibrary(g_mfPlatModule); g_mfPlatModule = nullptr; }
+    if (g_singleInstanceMutex) {
+        CloseHandle(g_singleInstanceMutex);
+        g_singleInstanceMutex = nullptr;
+    }
     CoUninitialize();
     return 0;
 }
