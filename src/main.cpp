@@ -5,6 +5,8 @@
 #include <strmif.h>
 #include <control.h>
 #include <evcode.h>
+#include <d3d9.h>
+#include <vmr9.h>
 #include <mfapi.h>
 #include <mfplay.h>
 #include <propvarutil.h>
@@ -17,6 +19,7 @@
 #include <locale>
 #include <string>
 #include <vector>
+#include <mutex>
 
 #pragma comment(lib, "strmiids.lib")
 
@@ -24,6 +27,8 @@ namespace fs = std::filesystem;
 
 static constexpr UINT WM_APP_TRAY = WM_APP + 1;
 static constexpr UINT WM_APP_DESKTOP = WM_APP + 2;
+static constexpr UINT WM_APP_FRAME = WM_APP + 3;
+static constexpr UINT WM_APP_RESTART_FFMPEG = WM_APP + 4;
 static constexpr UINT_PTR TIMER_KEEP_DESKTOP = 1;
 
 enum class FitMode { Fill = 0, Stretch = 1, Center = 2 };
@@ -48,6 +53,15 @@ IMediaSeeking* g_seeking = nullptr;
 IVideoWindow* g_videoWindow = nullptr;
 IBasicAudio* g_audio = nullptr;
 IMediaEventEx* g_mediaEvents = nullptr;
+IVMRWindowlessControl9* g_vmrWindowless = nullptr;
+IBaseFilter* g_vmrFilter = nullptr;
+HANDLE g_ffmpegProcess = nullptr;
+HANDLE g_ffmpegThread = nullptr;
+HANDLE g_ffmpegReadPipe = nullptr;
+std::vector<unsigned char> g_frameBuffer;
+std::mutex g_frameMutex;
+int g_frameWidth = 0;
+int g_frameHeight = 0;
 IMFPMediaPlayer* g_mfPlayer = nullptr;
 HWND g_mfVideoWindow = nullptr;
 HWND g_desktopHost = nullptr;
@@ -56,6 +70,7 @@ HMODULE g_mfPlayModule = nullptr;
 HMODULE g_mfPlatModule = nullptr;
 HANDLE g_singleInstanceMutex = nullptr;
 RECT g_virtualScreenRect{};
+int g_desktopHostArea = 0;
 
 using MfpCreateMediaPlayerFn = HRESULT(WINAPI*)(LPCWSTR, BOOL, MFP_CREATION_OPTIONS,
     IMFPMediaPlayerCallback*, HWND, IMFPMediaPlayer**);
@@ -93,6 +108,21 @@ public:
                     g_mfPlayer->SetAspectRatioMode(MFVideoARMode_PreservePicture);
                 g_mfPlayer->SetVolume(g_settings.muted ? 0.0f : g_settings.volume / 100.0f);
                 g_mfPlayer->SetMute(g_settings.muted ? TRUE : FALSE);
+                g_mfPlayer->GetVideoWindow(&g_mfVideoWindow);
+                if (g_mfVideoWindow) {
+                    RECT rc{};
+                    GetClientRect(g_wallWindow, &rc);
+                    ShowWindow(g_mfVideoWindow, SW_SHOW);
+                    SetWindowPos(g_mfVideoWindow, HWND_TOP, rc.left, rc.top,
+                        rc.right - rc.left, rc.bottom - rc.top,
+                        SWP_NOACTIVATE);
+                }
+                g_mfPlayer->GetVideoWindow(&g_mfVideoWindow);
+                if (g_mfVideoWindow) {
+                    ShowWindow(g_mfVideoWindow, SW_SHOW);
+                    SetWindowPos(g_mfVideoWindow, HWND_TOP, 0, 0, 0, 0,
+                        SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+                }
             }
             break;
         }
@@ -265,20 +295,21 @@ BOOL CALLBACK EnumDesktopWindowsProc(HWND hwnd, LPARAM) {
     if (_wcsicmp(cls, L"WorkerW") == 0) {
         HWND child = FindWindowExW(hwnd, nullptr, L"SHELLDLL_DefView", nullptr);
         if (child) {
-            HWND previous = GetWindow(hwnd, GW_HWNDPREV);
-            HWND next = GetWindow(hwnd, GW_HWNDNEXT);
-            wchar_t neighborClass[64]{};
-            if (previous) {
-                GetClassNameW(previous, neighborClass, 64);
-                if (_wcsicmp(neighborClass, L"WorkerW") == 0) g_desktopHost = previous;
-            }
-            if (!g_desktopHost && next) {
-                GetClassNameW(next, neighborClass, 64);
-                if (_wcsicmp(neighborClass, L"WorkerW") == 0) g_desktopHost = next;
-            }
-            return g_desktopHost ? FALSE : TRUE;
+            return TRUE;
         }
-        if (!g_desktopHost) g_desktopHost = hwnd;
+
+        RECT rc{};
+        if (GetWindowRect(hwnd, &rc)) {
+            int width = rc.right - rc.left;
+            int height = rc.bottom - rc.top;
+            if (width > 1 && height > 1) {
+                int area = width * height;
+                if (area > g_desktopHostArea) {
+                    g_desktopHostArea = area;
+                    g_desktopHost = hwnd;
+                }
+            }
+        }
     }
     return TRUE;
 }
@@ -287,6 +318,7 @@ HWND FindDesktopWorker() {
     HWND progman = FindWindowW(L"Progman", nullptr);
     if (progman) SendMessageTimeoutW(progman, 0x052C, 0, 0, SMTO_NORMAL, 1000, nullptr);
     g_desktopHost = nullptr;
+    g_desktopHostArea = 0;
     EnumWindows(EnumDesktopWindowsProc, 0);
     if (g_desktopHost) return g_desktopHost;
     return progman;
@@ -296,16 +328,10 @@ void ApplyFit();
 
 void ApplyDesktopRect() {
     if (!g_wallWindow) return;
-    if (g_desktopHost) {
-        RECT rc{};
-        GetClientRect(g_desktopHost, &rc);
-        g_virtualScreenRect = rc;
-    } else {
-        g_virtualScreenRect.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        g_virtualScreenRect.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        g_virtualScreenRect.right = g_virtualScreenRect.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        g_virtualScreenRect.bottom = g_virtualScreenRect.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    }
+    g_virtualScreenRect.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    g_virtualScreenRect.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    g_virtualScreenRect.right = g_virtualScreenRect.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    g_virtualScreenRect.bottom = g_virtualScreenRect.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
     int width = g_virtualScreenRect.right - g_virtualScreenRect.left;
     int height = g_virtualScreenRect.bottom - g_virtualScreenRect.top;
     SetWindowPos(g_wallWindow, HWND_BOTTOM,
@@ -314,8 +340,127 @@ void ApplyDesktopRect() {
     ApplyFit();
 }
 
+DWORD WINAPI FFmpegReaderThread(LPVOID) {
+    DWORD frameSize = static_cast<DWORD>(g_frameWidth * g_frameHeight * 4);
+    std::vector<unsigned char> frame(frameSize);
+    while (g_ffmpegReadPipe && g_ffmpegProcess) {
+        DWORD offset = 0;
+        bool ok = true;
+        while (offset < frameSize) {
+            DWORD read = 0;
+            if (!ReadFile(g_ffmpegReadPipe, frame.data() + offset, frameSize - offset, &read, nullptr) ||
+                read == 0) {
+                ok = false;
+                break;
+            }
+            offset += read;
+        }
+        if (!ok) {
+            if (g_wallWindow) PostMessageW(g_wallWindow, WM_APP_RESTART_FFMPEG, 0, 0);
+            break;
+        }
+        {
+            std::lock_guard<std::mutex> lock(g_frameMutex);
+            g_frameBuffer = frame;
+        }
+        if (g_wallWindow) PostMessageW(g_wallWindow, WM_APP_FRAME, 0, 0);
+    }
+    return 0;
+}
+
+std::wstring FindFFmpeg() {
+    wchar_t exe[MAX_PATH]{};
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring dir(exe);
+    size_t slash = dir.find_last_of(L"\\/");
+    if (slash != std::wstring::npos) dir.resize(slash);
+    std::wstring local = dir + L"\\ffmpeg.exe";
+    if (fs::exists(local)) return local;
+    const wchar_t* candidates[] = {
+        L"D:\\python\\Scripts\\ffmpeg.exe",
+        L"C:\\ffmpeg\\bin\\ffmpeg.exe"
+    };
+    for (const wchar_t* candidate : candidates)
+        if (fs::exists(candidate)) return candidate;
+    return L"";
+}
+
+void StopFFmpeg() {
+    if (g_ffmpegProcess) {
+        TerminateProcess(g_ffmpegProcess, 0);
+        WaitForSingleObject(g_ffmpegProcess, 1000);
+        CloseHandle(g_ffmpegProcess);
+        g_ffmpegProcess = nullptr;
+    }
+    if (g_ffmpegThread) {
+        WaitForSingleObject(g_ffmpegThread, 100);
+        CloseHandle(g_ffmpegThread);
+        g_ffmpegThread = nullptr;
+    }
+    if (g_ffmpegReadPipe) {
+        CloseHandle(g_ffmpegReadPipe);
+        g_ffmpegReadPipe = nullptr;
+    }
+}
+
+bool StartFFmpeg() {
+    StopFFmpeg();
+    std::wstring ffmpeg = FindFFmpeg();
+    if (ffmpeg.empty() || g_settings.videoPath.empty() || !fs::exists(g_settings.videoPath))
+        return false;
+
+    RECT rc{};
+    GetClientRect(g_wallWindow, &rc);
+    int width = rc.right - rc.left;
+    int height = rc.bottom - rc.top;
+    if (width <= 0 || height <= 0) return false;
+    if (width > 1280) width = 1280;
+    if (height > 720) height = 720;
+    g_frameWidth = width;
+    g_frameHeight = height;
+
+    SECURITY_ATTRIBUTES sa{sizeof(sa), nullptr, TRUE};
+    HANDLE writePipe = nullptr;
+    if (!CreatePipe(&g_ffmpegReadPipe, &writePipe, &sa, 0))
+        return false;
+    SetHandleInformation(g_ffmpegReadPipe, HANDLE_FLAG_INHERIT, 0);
+
+    std::wstring command = L"\"" + ffmpeg + L"\" -v error -re "
+        L"-i \"" + g_settings.videoPath +
+        L"\" -an -vf \"scale=" + std::to_wstring(width) + L":" + std::to_wstring(height) +
+        L":force_original_aspect_ratio=decrease,pad=" + std::to_wstring(width) + L":" +
+        std::to_wstring(height) + L":(ow-iw)/2:(oh-ih)/2\" -r 30 -pix_fmt bgra -f rawvideo pipe:1";
+
+    std::vector<wchar_t> commandBuffer(command.begin(), command.end());
+    commandBuffer.push_back(L'\0');
+
+    STARTUPINFOW startup{};
+    startup.cb = sizeof(startup);
+    startup.dwFlags = STARTF_USESTDHANDLES;
+    startup.hStdInput = GetStdHandle(STD_INPUT_HANDLE);
+    startup.hStdOutput = writePipe;
+    startup.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    PROCESS_INFORMATION process{};
+    if (!CreateProcessW(nullptr, commandBuffer.data(), nullptr, nullptr, TRUE,
+        CREATE_NO_WINDOW, nullptr, nullptr, &startup, &process)) {
+        CloseHandle(writePipe);
+        CloseHandle(g_ffmpegReadPipe);
+        g_ffmpegReadPipe = nullptr;
+        return false;
+    }
+    CloseHandle(writePipe);
+    g_ffmpegProcess = process.hProcess;
+    CloseHandle(process.hThread);
+    g_ffmpegThread = CreateThread(nullptr, 0, FFmpegReaderThread, nullptr, 0, nullptr);
+    return g_ffmpegThread != nullptr;
+}
+
 LRESULT CALLBACK WallWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+    case WM_APP_FRAME:
+        InvalidateRect(hwnd, nullptr, FALSE);
+        UpdateWindow(hwnd);
+        return 0;
     case WM_MOUSEACTIVATE:
         return MA_NOACTIVATE;
     case WM_NCHITTEST:
@@ -328,9 +473,28 @@ LRESULT CALLBACK WallWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_PAINT: {
         PAINTSTRUCT ps{};
         HDC dc = BeginPaint(hwnd, &ps);
-        HBRUSH brush = CreateSolidBrush(RGB(0, 0, 0));
-        FillRect(dc, &ps.rcPaint, brush);
-        DeleteObject(brush);
+        {
+            std::lock_guard<std::mutex> lock(g_frameMutex);
+            if (!g_frameBuffer.empty() && g_frameWidth > 0 && g_frameHeight > 0) {
+                BITMAPINFO bmi{};
+                bmi.bmiHeader.biSize = sizeof(bmi.bmiHeader);
+                bmi.bmiHeader.biWidth = g_frameWidth;
+                bmi.bmiHeader.biHeight = -g_frameHeight;
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = BI_RGB;
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                StretchDIBits(dc, rc.left, rc.top,
+                    rc.right - rc.left, rc.bottom - rc.top,
+                    0, 0, g_frameWidth, g_frameHeight,
+                    g_frameBuffer.data(), &bmi, DIB_RGB_COLORS, SRCCOPY);
+            } else {
+                HBRUSH brush = CreateSolidBrush(RGB(0, 0, 0));
+                FillRect(dc, &ps.rcPaint, brush);
+                DeleteObject(brush);
+            }
+        }
         EndPaint(hwnd, &ps);
         return 0;
     }
@@ -346,6 +510,8 @@ void ReleaseGraph() {
     if (g_videoWindow) { g_videoWindow->put_Visible(OAFALSE); g_videoWindow->put_Owner(reinterpret_cast<OAHWND>((HWND)0)); g_videoWindow->Release(); g_videoWindow = nullptr; }
     if (g_seeking) { g_seeking->Release(); g_seeking = nullptr; }
     if (g_audio) { g_audio->Release(); g_audio = nullptr; }
+    if (g_vmrWindowless) { g_vmrWindowless->Release(); g_vmrWindowless = nullptr; }
+    if (g_vmrFilter) { g_vmrFilter->Release(); g_vmrFilter = nullptr; }
     if (g_graph) { g_graph->Release(); g_graph = nullptr; }
 }
 
@@ -359,6 +525,38 @@ void ReleaseMediaFoundation() {
 }
 
 void ApplyFit() {
+    if (g_vmrWindowless) {
+        RECT rc{};
+        GetClientRect(g_wallWindow, &rc);
+        g_vmrWindowless->SetVideoClippingWindow(g_wallWindow);
+        g_vmrWindowless->SetBorderColor(RGB(0, 0, 0));
+        g_vmrWindowless->SetAspectRatioMode(
+            g_settings.fit == FitMode::Stretch
+                ? VMR9ARMode_None
+                : VMR9ARMode_LetterBox);
+        if (g_settings.fit == FitMode::Center) {
+            LONG width = 0, height = 0, arWidth = 0, arHeight = 0;
+            if (SUCCEEDED(g_vmrWindowless->GetNativeVideoSize(
+                &width, &height, &arWidth, &arHeight)) && width > 0 && height > 0) {
+                int boxWidth = rc.right - rc.left;
+                int boxHeight = rc.bottom - rc.top;
+                double scale = std::min(
+                    static_cast<double>(boxWidth) / width,
+                    static_cast<double>(boxHeight) / height);
+                int dstWidth = static_cast<int>(width * scale);
+                int dstHeight = static_cast<int>(height * scale);
+                int left = rc.left + (boxWidth - dstWidth) / 2;
+                int top = rc.top + (boxHeight - dstHeight) / 2;
+                RECT dst{left, top, left + dstWidth, top + dstHeight};
+                g_vmrWindowless->SetVideoPosition(nullptr, &dst);
+            }
+        } else {
+            g_vmrWindowless->SetVideoPosition(nullptr, &rc);
+        }
+        HDC dc = GetDC(g_wallWindow);
+        g_vmrWindowless->RepaintVideo(g_wallWindow, dc);
+        ReleaseDC(g_wallWindow, dc);
+    }
     if (g_mfPlayer) {
         g_mfPlayer->SetAspectRatioMode(
             g_settings.fit == FitMode::Stretch
@@ -397,6 +595,10 @@ void ApplyFit() {
     if (!g_videoWindow || !g_wallWindow) return;
     RECT rc{};
     GetClientRect(g_wallWindow, &rc);
+    g_videoWindow->put_Owner(reinterpret_cast<OAHWND>(g_wallWindow));
+    g_videoWindow->put_WindowStyle(WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN);
+    g_videoWindow->put_WindowStyleEx(WS_EX_NOACTIVATE);
+    g_videoWindow->put_Visible(OATRUE);
     if (g_settings.fit == FitMode::Center) {
         g_videoWindow->SetWindowPosition(rc.left, rc.top,
             rc.right - rc.left, rc.bottom - rc.top);
@@ -450,14 +652,54 @@ bool StartMediaFoundation() {
 bool StartVideo() {
     ReleaseMediaFoundation();
     ReleaseGraph();
+    StopFFmpeg();
     if (g_settings.videoPath.empty() || !fs::exists(g_settings.videoPath)) return false;
-    if (StartMediaFoundation()) return true;
+    if (StartFFmpeg()) {
+        g_settings.paused = false;
+        return true;
+    }
+
+    if (SUCCEEDED(CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER,
+        IID_IGraphBuilder, reinterpret_cast<void**>(&g_graph)))) {
+        if (SUCCEEDED(CoCreateInstance(CLSID_VideoMixingRenderer9, nullptr, CLSCTX_INPROC_SERVER,
+            IID_IBaseFilter, reinterpret_cast<void**>(&g_vmrFilter)))) {
+            IVMRFilterConfig9* vmrConfig = nullptr;
+            if (SUCCEEDED(g_vmrFilter->QueryInterface(IID_IVMRFilterConfig9,
+                reinterpret_cast<void**>(&vmrConfig)))) {
+                vmrConfig->SetNumberOfStreams(1);
+                vmrConfig->SetRenderingMode(VMR9Mode_Windowless);
+                vmrConfig->Release();
+            }
+            if (SUCCEEDED(g_vmrFilter->QueryInterface(IID_IVMRWindowlessControl9,
+                reinterpret_cast<void**>(&g_vmrWindowless)))) {
+                g_vmrWindowless->SetVideoClippingWindow(g_wallWindow);
+                g_vmrWindowless->SetBorderColor(RGB(0, 0, 0));
+                if (SUCCEEDED(g_graph->AddFilter(g_vmrFilter, L"Video Mixing Renderer 9")) &&
+                    SUCCEEDED(g_graph->RenderFile(g_settings.videoPath.c_str(), nullptr))) {
+                    g_graph->QueryInterface(IID_IMediaControl, reinterpret_cast<void**>(&g_control));
+                    g_graph->QueryInterface(IID_IMediaSeeking, reinterpret_cast<void**>(&g_seeking));
+                    g_graph->QueryInterface(IID_IBasicAudio, reinterpret_cast<void**>(&g_audio));
+                    g_graph->QueryInterface(IID_IMediaEventEx, reinterpret_cast<void**>(&g_mediaEvents));
+                    if (g_mediaEvents)
+                        g_mediaEvents->SetNotifyWindow(reinterpret_cast<OAHWND>(g_wallWindow), WM_APP_DESKTOP, 0);
+                    if (g_audio)
+                        g_audio->put_Volume(g_settings.muted ? -10000 : -5000 + g_settings.volume * 50);
+                    ApplyFit();
+                    if (g_control) g_control->Run();
+                    g_settings.paused = false;
+                    return true;
+                }
+            }
+        }
+    }
+    ReleaseGraph();
 
     if (FAILED(CoCreateInstance(CLSID_FilterGraph, nullptr, CLSCTX_INPROC_SERVER,
-        IID_IGraphBuilder, reinterpret_cast<void**>(&g_graph)))) return false;
+        IID_IGraphBuilder, reinterpret_cast<void**>(&g_graph))))
+        return StartMediaFoundation();
     if (FAILED(g_graph->RenderFile(g_settings.videoPath.c_str(), nullptr))) {
         ReleaseGraph();
-        return false;
+        return StartMediaFoundation();
     }
     g_graph->QueryInterface(IID_IMediaControl, reinterpret_cast<void**>(&g_control));
     g_graph->QueryInterface(IID_IMediaSeeking, reinterpret_cast<void**>(&g_seeking));
@@ -465,11 +707,18 @@ bool StartVideo() {
     g_graph->QueryInterface(IID_IBasicAudio, reinterpret_cast<void**>(&g_audio));
     g_graph->QueryInterface(IID_IMediaEventEx, reinterpret_cast<void**>(&g_mediaEvents));
 
+    if (!g_videoWindow) {
+        ReleaseGraph();
+        return StartMediaFoundation();
+    }
+
     if (g_videoWindow) {
-        g_videoWindow->put_Owner(reinterpret_cast<OAHWND>(g_wallWindow));
         g_videoWindow->put_WindowStyle(WS_CHILD | WS_CLIPSIBLINGS | WS_CLIPCHILDREN);
+        g_videoWindow->put_WindowStyleEx(WS_EX_NOACTIVATE);
+        g_videoWindow->put_Owner(reinterpret_cast<OAHWND>(g_wallWindow));
         g_videoWindow->put_MessageDrain(reinterpret_cast<OAHWND>(g_wallWindow));
         g_videoWindow->put_AutoShow(OATRUE);
+        g_videoWindow->put_Caption(OAFALSE);
         g_videoWindow->put_Visible(OATRUE);
     }
     if (g_audio) g_audio->put_Volume(g_settings.muted ? -10000 : -5000 + g_settings.volume * 50);
@@ -481,6 +730,12 @@ bool StartVideo() {
 }
 
 void TogglePause() {
+    if (g_ffmpegProcess) {
+        if (g_settings.paused) StartFFmpeg();
+        else StopFFmpeg();
+        g_settings.paused = !g_settings.paused;
+        return;
+    }
     if (g_mfPlayer) {
         MFP_MEDIAPLAYER_STATE state = MFP_MEDIAPLAYER_STATE_EMPTY;
         g_mfPlayer->GetState(&state);
@@ -662,6 +917,10 @@ void ShowSettings(HINSTANCE instance) {
 
 LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+    case WM_APP_RESTART_FFMPEG:
+        if (!g_settings.paused && g_settings.loop)
+            StartFFmpeg();
+        return 0;
     case WM_APP_TRAY:
         if (LOWORD(lParam) == WM_RBUTTONUP) ShowTrayMenu(hwnd);
         else if (LOWORD(lParam) == WM_LBUTTONDBLCLK) ShowSettings(GetModuleHandleW(nullptr));
@@ -708,6 +967,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_DESTROY:
         KillTimer(hwnd, TIMER_KEEP_DESKTOP);
         Shell_NotifyIconW(NIM_DELETE, &g_tray);
+        StopFFmpeg();
         ReleaseMediaFoundation();
         ReleaseGraph();
         PostQuitMessage(0);
@@ -751,24 +1011,20 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     wallClass.lpszClassName = L"SeaSpongeWallpaperCanvas";
     RegisterClassW(&wallClass);
 
-    g_desktopHost = FindDesktopWorker();
     RECT rc{};
-    if (g_desktopHost) GetClientRect(g_desktopHost, &rc);
-    else {
-        rc.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
-        rc.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
-        rc.right = rc.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
-        rc.bottom = rc.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
-    }
+    rc.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+    rc.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+    rc.right = rc.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+    rc.bottom = rc.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
     g_virtualScreenRect = rc;
     int width = rc.right - rc.left;
     int height = rc.bottom - rc.top;
     g_wallWindow = CreateWindowExW(
-        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         L"SeaSpongeWallpaperCanvas",
-        nullptr, (g_desktopHost ? WS_CHILD : WS_POPUP) | WS_VISIBLE | WS_CLIPSIBLINGS,
+        nullptr, WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS,
         rc.left, rc.top, width, height,
-        g_desktopHost, nullptr, instance, nullptr);
+        nullptr, nullptr, instance, nullptr);
     SetWindowPos(g_wallWindow, HWND_BOTTOM, rc.left, rc.top, width, height,
         SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 

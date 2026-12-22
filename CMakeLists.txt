@@ -20,3 +20,11 @@ if(MSVC)
 else()
     target_compile_options(海绵动态壁纸 PRIVATE -Wall -Wextra -O2)
 endif()
+
+find_program(FFMPEG_EXECUTABLE ffmpeg)
+if(FFMPEG_EXECUTABLE)
+    add_custom_command(TARGET 海绵动态壁纸 POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy_if_different
+            "${FFMPEG_EXECUTABLE}"
+            "$<TARGET_FILE_DIR:海绵动态壁纸>/ffmpeg.exe")
+endif()
