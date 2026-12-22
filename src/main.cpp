@@ -75,6 +75,7 @@ HMODULE g_mfPlatModule = nullptr;
 HANDLE g_singleInstanceMutex = nullptr;
 RECT g_virtualScreenRect{};
 int g_desktopHostArea = 0;
+bool g_desktopMode = false;
 
 using MfpCreateMediaPlayerFn = HRESULT(WINAPI*)(LPCWSTR, BOOL, MFP_CREATION_OPTIONS,
     IMFPMediaPlayerCallback*, HWND, IMFPMediaPlayer**);
@@ -342,7 +343,7 @@ void RebindWallpaperToDesktop() {
         if (GetClientRect(g_desktopHost, &rc)) g_virtualScreenRect = rc;
         int width = g_virtualScreenRect.right - g_virtualScreenRect.left;
         int height = g_virtualScreenRect.bottom - g_virtualScreenRect.top;
-        SetWindowPos(g_wallWindow, HWND_BOTTOM,
+        SetWindowPos(g_wallWindow, g_desktopMode ? HWND_TOPMOST : HWND_TOP,
             g_virtualScreenRect.left, g_virtualScreenRect.top, width, height,
             SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
         ShowWindow(g_wallWindow, SW_SHOWNOACTIVATE);
@@ -371,7 +372,7 @@ void ApplyDesktopRect() {
     }
     int width = g_virtualScreenRect.right - g_virtualScreenRect.left;
     int height = g_virtualScreenRect.bottom - g_virtualScreenRect.top;
-    SetWindowPos(g_wallWindow, HWND_BOTTOM,
+    SetWindowPos(g_wallWindow, HWND_TOP,
         g_virtualScreenRect.left, g_virtualScreenRect.top, width, height,
         SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     ApplyFit();
@@ -959,8 +960,10 @@ LRESULT CALLBACK LowLevelKeyboardProc(int code, WPARAM wParam, LPARAM lParam) {
             bool winDown =
                 (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 ||
                 (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
-            if (winDown && g_mainWindow)
+            if (winDown && g_mainWindow) {
+                g_desktopMode = !g_desktopMode;
                 PostMessageW(g_mainWindow, WM_APP_REBIND_DESKTOP, 0, 0);
+            }
         }
     }
     return CallNextHookEx(g_keyboardHook, code, wParam, lParam);
@@ -1096,7 +1099,7 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         nullptr, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
         rc.left, rc.top, width, height,
         g_desktopHost, nullptr, instance, nullptr);
-    SetWindowPos(g_wallWindow, HWND_BOTTOM, rc.left, rc.top, width, height,
+    SetWindowPos(g_wallWindow, HWND_TOP, rc.left, rc.top, width, height,
         SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 
     AddTray(main);
