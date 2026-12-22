@@ -7,6 +7,8 @@
 #include <evcode.h>
 #include <d3d9.h>
 #include <vmr9.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
 #include <mfapi.h>
 #include <mfplay.h>
 #include <propvarutil.h>
@@ -66,6 +68,7 @@ std::vector<unsigned char> g_frameBuffer;
 std::mutex g_frameMutex;
 int g_frameWidth = 0;
 int g_frameHeight = 0;
+int g_frameStride = 0;
 IMFPMediaPlayer* g_mfPlayer = nullptr;
 HWND g_mfVideoWindow = nullptr;
 HWND g_desktopHost = nullptr;
@@ -76,6 +79,14 @@ HANDLE g_singleInstanceMutex = nullptr;
 RECT g_virtualScreenRect{};
 int g_desktopHostArea = 0;
 bool g_desktopMode = false;
+CRITICAL_SECTION g_frameLock{};
+bool g_frameLockReady = false;
+std::vector<unsigned char> g_videoFrame;
+bool g_haveVideoFrame = false;
+IMFSourceReader* g_sourceReader = nullptr;
+HANDLE g_decodeThread = nullptr;
+HANDLE g_stopDecodeEvent = nullptr;
+LONG g_stopDecodeRequest = 0;
 
 using MfpCreateMediaPlayerFn = HRESULT(WINAPI*)(LPCWSTR, BOOL, MFP_CREATION_OPTIONS,
     IMFPMediaPlayerCallback*, HWND, IMFPMediaPlayer**);
@@ -307,7 +318,8 @@ BOOL CALLBACK EnumDesktopWindowsProc(HWND hwnd, LPARAM) {
         if (GetWindowRect(hwnd, &rc)) {
             int width = rc.right - rc.left;
             int height = rc.bottom - rc.top;
-            if (width > 1 && height > 1) {
+            if (width >= GetSystemMetrics(SM_CXSCREEN) &&
+                height >= GetSystemMetrics(SM_CYSCREEN)) {
                 int area = width * height;
                 if (area > g_desktopHostArea) {
                     g_desktopHostArea = area;
@@ -332,18 +344,30 @@ HWND FindDesktopWorker() {
 void ApplyFit();
 
 void RebindWallpaperToDesktop() {
-    HWND progman = FindWindowW(L"Progman", nullptr);
-    if (!progman) return;
-    SendMessageTimeoutW(progman, 0x052C, 0, 0, SMTO_NORMAL, 1000, nullptr);
-    g_desktopHost = progman;
+    HWND host = FindDesktopWorker();
+    if (!host) {
+        HWND progman = FindWindowW(L"Progman", nullptr);
+        if (progman) SendMessageTimeoutW(progman, 0x052C, 0, 0, SMTO_NORMAL, 1000, nullptr);
+        host = FindDesktopWorker();
+    }
+    if (!host) return;
+    g_desktopHost = host;
 
     if (g_wallWindow) {
         SetParent(g_wallWindow, g_desktopHost);
+        LONG_PTR style = GetWindowLongPtrW(g_wallWindow, GWL_STYLE);
+        LONG_PTR wanted = (style & ~(LONG_PTR)WS_POPUP) | WS_CHILD | WS_VISIBLE |
+            WS_CLIPSIBLINGS | WS_CLIPCHILDREN;
+        if (wanted != style) {
+            SetWindowLongPtrW(g_wallWindow, GWL_STYLE, wanted);
+            SetWindowPos(g_wallWindow, HWND_TOP, 0, 0, 0, 0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+        }
         RECT rc{};
         if (GetClientRect(g_desktopHost, &rc)) g_virtualScreenRect = rc;
         int width = g_virtualScreenRect.right - g_virtualScreenRect.left;
         int height = g_virtualScreenRect.bottom - g_virtualScreenRect.top;
-        SetWindowPos(g_wallWindow, g_desktopMode ? HWND_TOPMOST : HWND_TOP,
+        SetWindowPos(g_wallWindow, HWND_TOP,
             g_virtualScreenRect.left, g_virtualScreenRect.top, width, height,
             SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
         ShowWindow(g_wallWindow, SW_SHOWNOACTIVATE);
@@ -376,6 +400,185 @@ void ApplyDesktopRect() {
         g_virtualScreenRect.left, g_virtualScreenRect.top, width, height,
         SWP_NOACTIVATE | SWP_NOOWNERZORDER);
     ApplyFit();
+}
+
+void StopSourceReader() {
+    InterlockedExchange(&g_stopDecodeRequest, 1);
+    if (g_stopDecodeEvent) SetEvent(g_stopDecodeEvent);
+    if (g_decodeThread) {
+        WaitForSingleObject(g_decodeThread, 3000);
+        CloseHandle(g_decodeThread);
+        g_decodeThread = nullptr;
+    }
+    if (g_stopDecodeEvent) {
+        CloseHandle(g_stopDecodeEvent);
+        g_stopDecodeEvent = nullptr;
+    }
+    if (g_sourceReader) {
+        g_sourceReader->Release();
+        g_sourceReader = nullptr;
+    }
+    if (g_frameLockReady) {
+        EnterCriticalSection(&g_frameLock);
+        g_haveVideoFrame = false;
+        g_videoFrame.clear();
+        LeaveCriticalSection(&g_frameLock);
+    }
+}
+
+DWORD WINAPI SourceReaderThread(LPVOID) {
+    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    bool loop = g_settings.loop;
+    LARGE_INTEGER freq{}, start{}, now{};
+    QueryPerformanceFrequency(&freq);
+    bool baseSet = false;
+    LONGLONG baseTimestamp = 0;
+
+    for (;;) {
+        if (InterlockedCompareExchange(&g_stopDecodeRequest, 1, 1) == 1)
+            break;
+        if (g_settings.paused) {
+            Sleep(50);
+            baseSet = false;
+            continue;
+        }
+
+        DWORD streamIndex = 0, flags = 0;
+        LONGLONG timestamp = 0;
+        IMFSample* sample = nullptr;
+        HRESULT hr = g_sourceReader->ReadSample(
+            MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0,
+            &streamIndex, &flags, &timestamp, &sample);
+        if (FAILED(hr) || (flags & MF_SOURCE_READERF_ENDOFSTREAM)) {
+            if (sample) sample->Release();
+            if (loop) {
+                PROPVARIANT position{};
+                PropVariantInit(&position);
+                position.vt = VT_I8;
+                position.hVal.QuadPart = 0;
+                g_sourceReader->SetCurrentPosition(GUID_NULL, position);
+                PropVariantClear(&position);
+                baseSet = false;
+                continue;
+            }
+            break;
+        }
+        if (!sample) continue;
+
+        if (!baseSet) {
+            QueryPerformanceCounter(&start);
+            baseTimestamp = timestamp;
+            baseSet = true;
+        } else {
+            QueryPerformanceCounter(&now);
+            LONGLONG elapsed = (now.QuadPart - start.QuadPart) * 10000000LL / freq.QuadPart;
+            LONGLONG due = timestamp - baseTimestamp;
+            if (due > elapsed) Sleep(static_cast<DWORD>((due - elapsed) / 10000));
+        }
+
+        IMFMediaBuffer* buffer = nullptr;
+        if (SUCCEEDED(sample->ConvertToContiguousBuffer(&buffer)) && buffer) {
+            BYTE* data = nullptr;
+            DWORD length = 0;
+            if (SUCCEEDED(buffer->Lock(&data, nullptr, &length))) {
+                EnterCriticalSection(&g_frameLock);
+                if (g_frameWidth > 0 && g_frameHeight > 0) {
+                    size_t needed = static_cast<size_t>(g_frameWidth) * g_frameHeight * 4;
+                    if (length >= needed) {
+                        g_videoFrame.resize(needed);
+                        int rowBytes = g_frameWidth * 4;
+                        int step = g_frameStride != 0
+                            ? (g_frameStride < 0 ? -g_frameStride : g_frameStride)
+                            : rowBytes;
+                        const BYTE* source = data;
+                        if (g_frameStride < 0)
+                            source += static_cast<size_t>(g_frameHeight - 1) * step;
+                        BYTE* destination = g_videoFrame.data();
+                        for (int y = 0; y < g_frameHeight; ++y) {
+                            memcpy(destination + static_cast<size_t>(y) * rowBytes,
+                                source, rowBytes);
+                            source += g_frameStride < 0 ? -step : step;
+                        }
+                        g_haveVideoFrame = true;
+                    }
+                }
+                LeaveCriticalSection(&g_frameLock);
+                buffer->Unlock();
+                if (g_wallWindow) InvalidateRect(g_wallWindow, nullptr, FALSE);
+            }
+            buffer->Release();
+        }
+        sample->Release();
+    }
+    CoUninitialize();
+    return 0;
+}
+
+bool StartSourceReader(const std::wstring& path) {
+    StopSourceReader();
+    if (path.empty() || !fs::exists(path)) return false;
+
+    HRESULT hr = MFCreateSourceReaderFromURL(path.c_str(), nullptr, &g_sourceReader);
+    if (FAILED(hr) || !g_sourceReader) return false;
+
+    g_sourceReader->SetStreamSelection(MF_SOURCE_READER_ALL_STREAMS, FALSE);
+    hr = g_sourceReader->SetStreamSelection(MF_SOURCE_READER_FIRST_VIDEO_STREAM, TRUE);
+    if (FAILED(hr)) return false;
+
+    IMFMediaType* native = nullptr;
+    UINT32 width = 0, height = 0;
+    hr = g_sourceReader->GetNativeMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, 0, &native);
+    if (SUCCEEDED(hr) && native) {
+        UINT64 size = 0;
+        if (SUCCEEDED(native->GetUINT64(MF_MT_FRAME_SIZE, &size))) {
+            width = static_cast<UINT32>(size >> 32);
+            height = static_cast<UINT32>(size & 0xFFFFFFFF);
+        }
+        native->Release();
+    }
+    if (!width || !height) return false;
+
+    int targetWidth = GetSystemMetrics(SM_CXSCREEN);
+    int targetHeight = GetSystemMetrics(SM_CYSCREEN);
+    if (targetWidth <= 0 || targetHeight <= 0) {
+        targetWidth = 1280;
+        targetHeight = 720;
+    }
+    if (targetWidth > 1920) targetWidth = 1920;
+    if (targetHeight > 1080) targetHeight = 1080;
+
+    IMFMediaType* output = nullptr;
+    hr = MFCreateMediaType(&output);
+    if (FAILED(hr) || !output) return false;
+    output->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Video);
+    output->SetGUID(MF_MT_SUBTYPE, MFVideoFormat_RGB32);
+    output->SetUINT64(MF_MT_FRAME_SIZE,
+        (static_cast<UINT64>(targetWidth) << 32) | targetHeight);
+    output->SetUINT32(MF_MT_INTERLACE_MODE, MFVideoInterlace_Progressive);
+    hr = g_sourceReader->SetCurrentMediaType(
+        MF_SOURCE_READER_FIRST_VIDEO_STREAM, nullptr, output);
+    output->Release();
+    if (FAILED(hr)) return false;
+
+    IMFMediaType* current = nullptr;
+    hr = g_sourceReader->GetCurrentMediaType(MF_SOURCE_READER_FIRST_VIDEO_STREAM, &current);
+    if (FAILED(hr) || !current) return false;
+    UINT64 size = 0;
+    current->GetUINT64(MF_MT_FRAME_SIZE, &size);
+    g_frameWidth = static_cast<int>(size >> 32);
+    g_frameHeight = static_cast<int>(size & 0xFFFFFFFF);
+    UINT32 stride = 0;
+    if (FAILED(current->GetUINT32(MF_MT_DEFAULT_STRIDE, &stride)))
+        stride = static_cast<UINT32>(g_frameWidth * 4);
+    g_frameStride = static_cast<int>(stride);
+    current->Release();
+    if (!g_frameWidth || !g_frameHeight) return false;
+
+    InterlockedExchange(&g_stopDecodeRequest, 0);
+    g_stopDecodeEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+    g_decodeThread = CreateThread(nullptr, 0, SourceReaderThread, nullptr, 0, nullptr);
+    g_settings.paused = false;
+    return g_decodeThread != nullptr;
 }
 
 DWORD WINAPI FFmpegReaderThread(LPVOID) {
@@ -511,6 +714,34 @@ LRESULT CALLBACK WallWindowProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPara
     case WM_PAINT: {
         PAINTSTRUCT ps{};
         HDC dc = BeginPaint(hwnd, &ps);
+        if (g_frameLockReady) {
+            EnterCriticalSection(&g_frameLock);
+            if (g_haveVideoFrame && g_frameWidth > 0 && g_frameHeight > 0) {
+                RECT rc{};
+                GetClientRect(hwnd, &rc);
+                BITMAPINFO bmi{};
+                bmi.bmiHeader.biSize = sizeof(bmi.bmiHeader);
+                bmi.bmiHeader.biWidth = g_frameWidth;
+                bmi.bmiHeader.biHeight = -g_frameHeight;
+                bmi.bmiHeader.biPlanes = 1;
+                bmi.bmiHeader.biBitCount = 32;
+                bmi.bmiHeader.biCompression = BI_RGB;
+                SetStretchBltMode(dc, COLORONCOLOR);
+                if (rc.right == g_frameWidth && rc.bottom == g_frameHeight) {
+                    SetDIBitsToDevice(dc, 0, 0, g_frameWidth, g_frameHeight,
+                        0, 0, 0, g_frameHeight, g_videoFrame.data(), &bmi,
+                        DIB_RGB_COLORS);
+                } else {
+                    StretchDIBits(dc, 0, 0, rc.right - rc.left, rc.bottom - rc.top,
+                        0, 0, g_frameWidth, g_frameHeight, g_videoFrame.data(),
+                        &bmi, DIB_RGB_COLORS, SRCCOPY);
+                }
+                LeaveCriticalSection(&g_frameLock);
+                EndPaint(hwnd, &ps);
+                return 0;
+            }
+            LeaveCriticalSection(&g_frameLock);
+        }
         {
             std::lock_guard<std::mutex> lock(g_frameMutex);
             if (!g_frameBuffer.empty() && g_frameWidth > 0 && g_frameHeight > 0) {
@@ -692,6 +923,7 @@ bool StartVideo() {
     ReleaseGraph();
     StopFFmpeg();
     if (g_settings.videoPath.empty() || !fs::exists(g_settings.videoPath)) return false;
+    StopSourceReader();
     if (StartFFmpeg()) {
         g_settings.paused = false;
         return true;
@@ -768,6 +1000,10 @@ bool StartVideo() {
 }
 
 void TogglePause() {
+    if (g_sourceReader) {
+        g_settings.paused = !g_settings.paused;
+        return;
+    }
     if (g_ffmpegProcess) {
         if (g_settings.paused) StartFFmpeg();
         else StopFFmpeg();
@@ -961,7 +1197,6 @@ LRESULT CALLBACK LowLevelKeyboardProc(int code, WPARAM wParam, LPARAM lParam) {
                 (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 ||
                 (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
             if (winDown && g_mainWindow) {
-                g_desktopMode = !g_desktopMode;
                 PostMessageW(g_mainWindow, WM_APP_REBIND_DESKTOP, 0, 0);
             }
         }
@@ -1002,7 +1237,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
     case WM_TIMER:
         if (wParam == TIMER_KEEP_DESKTOP) {
-            ApplyDesktopRect();
+            RebindWallpaperToDesktop();
             if (g_videoWindow) ApplyFit();
         } else if (wParam == TIMER_REBIND_DESKTOP) {
             KillTimer(hwnd, TIMER_REBIND_DESKTOP);
@@ -1032,6 +1267,7 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             g_keyboardHook = nullptr;
         }
         Shell_NotifyIconW(NIM_DELETE, &g_tray);
+        StopSourceReader();
         StopFFmpeg();
         ReleaseMediaFoundation();
         ReleaseGraph();
@@ -1043,6 +1279,11 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
 int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+    if (!g_frameLockReady) {
+        InitializeCriticalSection(&g_frameLock);
+        g_frameLockReady = true;
+    }
+    MFStartup(MF_VERSION);
 
     g_singleInstanceMutex = CreateMutexW(nullptr, TRUE,
         L"Local\\SeaSpongeWallpaper.SingleInstance");
@@ -1081,7 +1322,8 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
 
     HWND progman = FindWindowW(L"Progman", nullptr);
     if (progman) SendMessageTimeoutW(progman, 0x052C, 0, 0, SMTO_NORMAL, 1000, nullptr);
-    g_desktopHost = progman ? progman : FindDesktopWorker();
+    g_desktopHost = FindDesktopWorker();
+    if (!g_desktopHost) g_desktopHost = progman;
 
     RECT rc{};
     if (!g_desktopHost || !GetClientRect(g_desktopHost, &rc)) {
@@ -1125,6 +1367,12 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     if (g_singleInstanceMutex) {
         CloseHandle(g_singleInstanceMutex);
         g_singleInstanceMutex = nullptr;
+    }
+    StopSourceReader();
+    MFShutdown();
+    if (g_frameLockReady) {
+        DeleteCriticalSection(&g_frameLock);
+        g_frameLockReady = false;
     }
     CoUninitialize();
     return 0;
