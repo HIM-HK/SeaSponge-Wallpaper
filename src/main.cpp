@@ -29,6 +29,8 @@ static constexpr UINT WM_APP_TRAY = WM_APP + 1;
 static constexpr UINT WM_APP_DESKTOP = WM_APP + 2;
 static constexpr UINT WM_APP_FRAME = WM_APP + 3;
 static constexpr UINT WM_APP_RESTART_FFMPEG = WM_APP + 4;
+static constexpr UINT WM_APP_REBIND_DESKTOP = WM_APP + 5;
+static constexpr UINT_PTR TIMER_REBIND_DESKTOP = 2;
 static constexpr UINT_PTR TIMER_KEEP_DESKTOP = 1;
 
 enum class FitMode { Fill = 0, Stretch = 1, Center = 2 };
@@ -58,6 +60,8 @@ IBaseFilter* g_vmrFilter = nullptr;
 HANDLE g_ffmpegProcess = nullptr;
 HANDLE g_ffmpegThread = nullptr;
 HANDLE g_ffmpegReadPipe = nullptr;
+HWND g_mainWindow = nullptr;
+HHOOK g_keyboardHook = nullptr;
 std::vector<unsigned char> g_frameBuffer;
 std::mutex g_frameMutex;
 int g_frameWidth = 0;
@@ -326,12 +330,45 @@ HWND FindDesktopWorker() {
 
 void ApplyFit();
 
+void RebindWallpaperToDesktop() {
+    HWND progman = FindWindowW(L"Progman", nullptr);
+    if (!progman) return;
+    SendMessageTimeoutW(progman, 0x052C, 0, 0, SMTO_NORMAL, 1000, nullptr);
+    g_desktopHost = progman;
+
+    if (g_wallWindow) {
+        SetParent(g_wallWindow, g_desktopHost);
+        RECT rc{};
+        if (GetClientRect(g_desktopHost, &rc)) g_virtualScreenRect = rc;
+        int width = g_virtualScreenRect.right - g_virtualScreenRect.left;
+        int height = g_virtualScreenRect.bottom - g_virtualScreenRect.top;
+        SetWindowPos(g_wallWindow, HWND_BOTTOM,
+            g_virtualScreenRect.left, g_virtualScreenRect.top, width, height,
+            SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_SHOWWINDOW);
+        ShowWindow(g_wallWindow, SW_SHOWNOACTIVATE);
+        ApplyFit();
+        InvalidateRect(g_wallWindow, nullptr, TRUE);
+        UpdateWindow(g_wallWindow);
+    }
+}
+
+void ApplyFit();
+
 void ApplyDesktopRect() {
     if (!g_wallWindow) return;
-    g_virtualScreenRect.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    g_virtualScreenRect.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    g_virtualScreenRect.right = g_virtualScreenRect.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    g_virtualScreenRect.bottom = g_virtualScreenRect.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (g_desktopHost) {
+        RECT rc{};
+        if (GetClientRect(g_desktopHost, &rc)) {
+            g_virtualScreenRect = rc;
+        }
+    }
+    if (!g_desktopHost || g_virtualScreenRect.right <= g_virtualScreenRect.left ||
+        g_virtualScreenRect.bottom <= g_virtualScreenRect.top) {
+        g_virtualScreenRect.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        g_virtualScreenRect.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        g_virtualScreenRect.right = g_virtualScreenRect.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        g_virtualScreenRect.bottom = g_virtualScreenRect.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    }
     int width = g_virtualScreenRect.right - g_virtualScreenRect.left;
     int height = g_virtualScreenRect.bottom - g_virtualScreenRect.top;
     SetWindowPos(g_wallWindow, HWND_BOTTOM,
@@ -915,8 +952,25 @@ void ShowSettings(HINSTANCE instance) {
     if (g_settingsWindow) ShowWindow(g_settingsWindow, SW_SHOW);
 }
 
+LRESULT CALLBACK LowLevelKeyboardProc(int code, WPARAM wParam, LPARAM lParam) {
+    if (code >= 0 && (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN)) {
+        auto* data = reinterpret_cast<KBDLLHOOKSTRUCT*>(lParam);
+        if (data && data->vkCode == 'D') {
+            bool winDown =
+                (GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 ||
+                (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0;
+            if (winDown && g_mainWindow)
+                PostMessageW(g_mainWindow, WM_APP_REBIND_DESKTOP, 0, 0);
+        }
+    }
+    return CallNextHookEx(g_keyboardHook, code, wParam, lParam);
+}
+
 LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     switch (msg) {
+    case WM_APP_REBIND_DESKTOP:
+        SetTimer(hwnd, TIMER_REBIND_DESKTOP, 300, nullptr);
+        return 0;
     case WM_APP_RESTART_FFMPEG:
         if (!g_settings.paused && g_settings.loop)
             StartFFmpeg();
@@ -947,6 +1001,9 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         if (wParam == TIMER_KEEP_DESKTOP) {
             ApplyDesktopRect();
             if (g_videoWindow) ApplyFit();
+        } else if (wParam == TIMER_REBIND_DESKTOP) {
+            KillTimer(hwnd, TIMER_REBIND_DESKTOP);
+            RebindWallpaperToDesktop();
         }
         return 0;
     case WM_COMMAND:
@@ -966,6 +1023,11 @@ LRESULT CALLBACK MainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         return 0;
     case WM_DESTROY:
         KillTimer(hwnd, TIMER_KEEP_DESKTOP);
+        KillTimer(hwnd, TIMER_REBIND_DESKTOP);
+        if (g_keyboardHook) {
+            UnhookWindowsHookEx(g_keyboardHook);
+            g_keyboardHook = nullptr;
+        }
         Shell_NotifyIconW(NIM_DELETE, &g_tray);
         StopFFmpeg();
         ReleaseMediaFoundation();
@@ -1002,6 +1064,9 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
         WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, 1, 1,
         nullptr, nullptr, instance, nullptr);
     if (!main) return 1;
+    g_mainWindow = main;
+    g_keyboardHook = SetWindowsHookExW(WH_KEYBOARD_LL,
+        LowLevelKeyboardProc, GetModuleHandleW(nullptr), 0);
 
     WNDCLASSW wallClass{};
     wallClass.lpfnWndProc = WallWindowProc;
@@ -1011,20 +1076,26 @@ int WINAPI wWinMain(HINSTANCE instance, HINSTANCE, PWSTR, int) {
     wallClass.lpszClassName = L"SeaSpongeWallpaperCanvas";
     RegisterClassW(&wallClass);
 
+    HWND progman = FindWindowW(L"Progman", nullptr);
+    if (progman) SendMessageTimeoutW(progman, 0x052C, 0, 0, SMTO_NORMAL, 1000, nullptr);
+    g_desktopHost = progman ? progman : FindDesktopWorker();
+
     RECT rc{};
-    rc.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
-    rc.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
-    rc.right = rc.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
-    rc.bottom = rc.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    if (!g_desktopHost || !GetClientRect(g_desktopHost, &rc)) {
+        rc.left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        rc.top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        rc.right = rc.left + GetSystemMetrics(SM_CXVIRTUALSCREEN);
+        rc.bottom = rc.top + GetSystemMetrics(SM_CYVIRTUALSCREEN);
+    }
     g_virtualScreenRect = rc;
     int width = rc.right - rc.left;
     int height = rc.bottom - rc.top;
     g_wallWindow = CreateWindowExW(
         WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
         L"SeaSpongeWallpaperCanvas",
-        nullptr, WS_POPUP | WS_VISIBLE | WS_CLIPSIBLINGS,
+        nullptr, WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS,
         rc.left, rc.top, width, height,
-        nullptr, nullptr, instance, nullptr);
+        g_desktopHost, nullptr, instance, nullptr);
     SetWindowPos(g_wallWindow, HWND_BOTTOM, rc.left, rc.top, width, height,
         SWP_NOACTIVATE | SWP_NOOWNERZORDER);
 
